@@ -1,0 +1,33 @@
+{
+  "name": "pg-drive-backup",
+  "version": "1.0.0",
+  "description": "Standalone PostgreSQL to Google Drive backup service with OAuth2, gzip compression, retention cleanup, SQLite history, and Hono management API.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "tsx --test tests/**/*.test.ts",
+    "backup:now": "tsx src/index.ts --run-backup",
+    "cleanup:now": "tsx src/index.ts --run-cleanup",
+    "cleanup:dry": "tsx src/index.ts --run-cleanup --dry-run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.7",
+    "dotenv": "^16.4.7",
+    "googleapis": "^144.0.0",
+    "hono": "^4.6.16",
+    "node-cron": "^3.0.3",
+    "pg": "^8.13.1",
+    "pino": "^9.6.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/node-cron": "^3.0.11",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,18 @@
+services:
+  pg-drive-backup:
+    build: .
+    container_name: pg-drive-backup
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+    ports:
+      - "${API_PORT:-3000}:3000"
+    volumes:
+      - pg_backup_data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  pg_backup_data:
