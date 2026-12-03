@@ -14,12 +14,12 @@ import {
 } from '../services/drive.service.js';
 import { queryHistory } from '../services/history.service.js';
 import { listDatabases } from '../services/postgres.service.js';
+import { renderDocsHtml } from './docs-page.js';
 
 export interface ApiAppDependencies {
   apiToken: string;
   tz: string;
   cronBackup: string;
-  cronCleanup: string;
   listDatabases: typeof listDatabases;
   listProjectFolders: typeof listProjectFolders;
   listFolderBackups: typeof listFolderBackups;
@@ -54,7 +54,6 @@ export function createApiApp(
     apiToken: overrides.apiToken ?? env!.API_TOKEN,
     tz: overrides.tz ?? env!.TZ,
     cronBackup: overrides.cronBackup ?? env!.CRON_BACKUP,
-    cronCleanup: overrides.cronCleanup ?? env!.CRON_CLEANUP,
     listDatabases: overrides.listDatabases ?? listDatabases,
     listProjectFolders: overrides.listProjectFolders ?? listProjectFolders,
     listFolderBackups: overrides.listFolderBackups ?? listFolderBackups,
@@ -71,6 +70,16 @@ export function createApiApp(
 
   const app = new Hono();
 
+  const PUBLIC_PATHS = new Set(['/', '/docs', '/health']);
+
+  app.get('/', (c) => {
+    return c.redirect('/docs', 302);
+  });
+
+  app.get('/docs', (c) => {
+    return c.html(renderDocsHtml());
+  });
+
   app.get('/health', (c) => {
     return c.json({
       status: 'ok',
@@ -78,14 +87,13 @@ export function createApiApp(
       scheduler: {
         tz: deps.tz,
         cronBackup: deps.cronBackup,
-        cronCleanup: deps.cronCleanup,
       },
       jobStatus: deps.getJobStatus(),
     });
   });
 
   app.use('*', async (c, next) => {
-    if (c.req.path === '/health') {
+    if (PUBLIC_PATHS.has(c.req.path)) {
       return next();
     }
 

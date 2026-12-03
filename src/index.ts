@@ -49,22 +49,6 @@ const backupTask = cron.schedule(
   { timezone: env.TZ }
 );
 
-const cleanupTask = cron.schedule(
-  env.CRON_CLEANUP,
-  async () => {
-    if (!tryAcquireJob('cleanup')) {
-      logger.warn('Cron de limpeza ignorado: já existe um job em execução');
-      return;
-    }
-    try {
-      await runCleanupJob({ dryRun: false, trigger: 'cron' });
-    } finally {
-      releaseJob();
-    }
-  },
-  { timezone: env.TZ }
-);
-
 let httpServer: ReturnType<typeof serve> | null = null;
 if (env.API_ENABLED) {
   const app = createApiApp();
@@ -83,8 +67,6 @@ logger.info(
   {
     tz: env.TZ,
     cronBackup: env.CRON_BACKUP,
-    cronCleanup: env.CRON_CLEANUP,
-    retentionDays: env.RETENTION_DAYS,
     keepLast: env.RETENTION_KEEP_LAST,
     apiEnabled: env.API_ENABLED,
     apiPort: env.API_PORT,
@@ -95,7 +77,6 @@ logger.info(
 function shutdown(signal: string): void {
   logger.info({ signal }, 'Encerrando pg-drive-backup...');
   backupTask.stop();
-  cleanupTask.stop();
 
   const finalize = () => {
     closeHistoryDb();

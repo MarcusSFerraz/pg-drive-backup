@@ -49,9 +49,7 @@ export const envSchema = z
     GOOGLE_REFRESH_TOKEN: z.string().min(1),
     GOOGLE_DRIVE_ROOT_FOLDER_ID: z.string().min(1),
 
-    CRON_BACKUP: z.string().default('0 3 * * *'),
-    CRON_CLEANUP: z.string().default('0 4 * * 0'),
-    RETENTION_DAYS: z.coerce.number().int().min(1).default(7),
+    CRON_BACKUP: z.string().default('0 1 * * *'),
     RETENTION_KEEP_LAST: z.coerce.number().int().min(1).default(7),
 
     DISCORD_WEBHOOK_URL: z.string().optional().default(''),

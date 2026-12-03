@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseCsvList, parseEnv } from '../src/config/env.js';
-import { buildBackupFileName, formatDateDDMMYYYY } from '../src/jobs/backup.job.js';
-import { isManagedBackupFile, selectFilesToDelete } from '../src/jobs/cleanup.job.js';
+import {
+  buildBackupFileName,
+  formatDateDDMMYYYY,
+  formatYesterdayDDMMYYYY,
+} from '../src/jobs/backup.job.js';
+import {
+  isManagedBackupFile,
+  parseBackupFileDateMs,
+  selectFilesToDelete,
+} from '../src/jobs/cleanup.job.js';
 import { filterDatabases } from '../src/services/postgres.service.js';
 
 const baseValidEnv = {
@@ -31,6 +39,8 @@ test('parseEnv validates required fields and requires API_TOKEN when API_ENABLED
   assert.equal(parsed.PG_PORT, 5432);
   assert.equal(parsed.API_ENABLED, true);
   assert.equal(parsed.API_PORT, 3000);
+  assert.equal(parsed.CRON_BACKUP, '0 1 * * *');
+  assert.equal(parsed.RETENTION_KEEP_LAST, 7);
 
   assert.throws(() =>
     parseEnv({
@@ -71,6 +81,25 @@ test('formatDateDDMMYYYY and buildBackupFileName format correctly in configured 
   assert.equal(buildBackupFileName('zenin', dateTag), 'zenin-backup-02122026.sql.gz');
 });
 
+test('formatYesterdayDDMMYYYY returns the previous calendar day in configured timezone', () => {
+  // 2026-12-03 01:00 BRT (04:00 UTC) -> yesterday is 02/12/2026
+  const brtOneAm = new Date('2026-12-03T04:00:00.000Z');
+  assert.equal(formatYesterdayDDMMYYYY(brtOneAm, 'America/Sao_Paulo'), '02122026');
+
+  // 2026-01-01 01:00 BRT (04:00 UTC) -> yesterday crosses year boundary to 31/12/2025
+  const newYearOneAm = new Date('2026-01-01T04:00:00.000Z');
+  assert.equal(formatYesterdayDDMMYYYY(newYearOneAm, 'America/Sao_Paulo'), '31122025');
+});
+
+test('parseBackupFileDateMs extracts UTC midnight from valid backup filenames', () => {
+  assert.equal(
+    parseBackupFileDateMs('zenin-backup-02122026.sql.gz'),
+    Date.UTC(2026, 11, 2)
+  );
+  assert.equal(parseBackupFileDateMs('zenin-backup-31022026.sql.gz'), null);
+  assert.equal(parseBackupFileDateMs('readme.txt'), null);
+});
+
 test('isManagedBackupFile matches .sql and .sql.gz backup names only', () => {
   assert.equal(isManagedBackupFile('zenin-backup-02122026.sql.gz'), true);
   assert.equal(isManagedBackupFile('zenin-backup-02122026.sql'), true);
@@ -78,33 +107,34 @@ test('isManagedBackupFile matches .sql and .sql.gz backup names only', () => {
   assert.equal(isManagedBackupFile('zenin-backup-latest.sql.gz'), false);
 });
 
-test('selectFilesToDelete preserves keepLast newest backups and deletes only older than retentionDays', () => {
-  const now = new Date('2026-12-20T12:00:00.000Z').getTime();
+test('selectFilesToDelete keeps exactly keepLast newest backups ordered by filename date (fallback createdTime)', () => {
   const daysAgo = (days: number) =>
-    new Date(now - days * 24 * 60 * 60 * 1000).toISOString();
+    new Date(Date.UTC(2026, 11, 20, 4, 0, 0) - days * 24 * 60 * 60 * 1000).toISOString();
 
-  // Ordered newest first (as returned by Drive API orderBy: createdTime desc)
+  // Intentionally unordered to verify sorting by filename date
   const files = [
-    { id: '1', name: 'db-backup-20122026.sql.gz', createdTime: daysAgo(0) },
-    { id: '2', name: 'db-backup-19122026.sql.gz', createdTime: daysAgo(1) },
-    { id: '3', name: 'db-backup-18122026.sql.gz', createdTime: daysAgo(2) },
-    { id: '4', name: 'db-backup-17122026.sql.gz', createdTime: daysAgo(3) },
-    { id: '5', name: 'db-backup-16122026.sql.gz', createdTime: daysAgo(4) },
-    { id: '6', name: 'db-backup-15122026.sql.gz', createdTime: daysAgo(5) },
-    { id: '7', name: 'db-backup-14122026.sql.gz', createdTime: daysAgo(6) },
-    // Beyond 7 newest, but still <= 7 days old -> must be kept
-    { id: '8', name: 'db-backup-13122026.sql.gz', createdTime: daysAgo(7) },
-    // Beyond 7 newest and > 7 days old -> must be deleted
-    { id: '9', name: 'db-backup-10122026.sql.gz', createdTime: daysAgo(10) },
+    { id: '8', name: 'db-backup-12122026.sql.gz', createdTime: daysAgo(8) },
+    { id: '1', name: 'db-backup-19122026.sql.gz', createdTime: daysAgo(1) },
+    { id: '9', name: 'db-backup-10122026.sql.gz', createdTime: daysAgo(0) }, // newer createdTime, but older filename date
+    { id: '3', name: 'db-backup-17122026.sql.gz', createdTime: daysAgo(3) },
+    { id: '2', name: 'db-backup-18122026.sql.gz', createdTime: daysAgo(2) },
+    { id: '4', name: 'db-backup-16122026.sql.gz', createdTime: daysAgo(4) },
+    { id: '5', name: 'db-backup-15122026.sql.gz', createdTime: daysAgo(5) },
+    { id: '6', name: 'db-backup-14122026.sql.gz', createdTime: daysAgo(6) },
+    { id: '7', name: 'db-backup-13122026.sql.gz', createdTime: daysAgo(7) },
     // Unmanaged manual file -> must be ignored completely
     { id: '10', name: 'readme.txt', createdTime: daysAgo(30) },
   ];
 
-  const result = selectFilesToDelete(files, 7, 7, now);
+  const result = selectFilesToDelete(files, 7);
   assert.equal(result.managedCount, 9);
   assert.equal(result.keptCount, 7);
   assert.deepEqual(
     result.toDelete.map((f) => f.id),
-    ['9']
+    ['8', '9']
   );
+
+  // When <= keepLast (7), nothing is deleted
+  const withinLimit = selectFilesToDelete(files.slice(0, 7), 7);
+  assert.equal(withinLimit.toDelete.length, 0);
 });

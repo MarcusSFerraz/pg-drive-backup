@@ -68,8 +68,7 @@ test('Hono API enforces Bearer auth and serves management endpoints', async () =
   const app = createApiApp({
     apiToken: 'test-token-123',
     tz: 'America/Sao_Paulo',
-    cronBackup: '0 3 * * *',
-    cronCleanup: '0 4 * * 0',
+    cronBackup: '0 1 * * *',
     listDatabases: async () => ['zenin', 'analytics'],
     listProjectFolders: async () => [{ id: 'folder-1', name: 'zenin' }],
     listFolderBackups: async () => [
@@ -93,7 +92,6 @@ test('Hono API enforces Bearer auth and serves management endpoints', async () =
     runBackupJob: async () => [],
     runCleanupJob: async ({ dryRun }) => ({
       dryRun: Boolean(dryRun),
-      retentionDays: 7,
       keepLast: 7,
       totalDeleted: 1,
       folders: [
@@ -199,4 +197,29 @@ test('Hono API enforces Bearer auth and serves management endpoints', async () =
   };
   assert.equal(cleanupJson.dryRun, true);
   assert.equal(cleanupJson.totalDeleted, 1);
+
+  // / redirects publicly to /docs
+  const rootRes = await app.request('/');
+  assert.equal(rootRes.status, 302);
+  assert.equal(rootRes.headers.get('location'), '/docs');
+
+  // /docs returns public interactive HTML documentation
+  const docsRes = await app.request('/docs');
+  assert.equal(docsRes.status, 200);
+  assert.match(docsRes.headers.get('content-type') ?? '', /^text\/html/i);
+  const docsHtml = await docsRes.text();
+  for (const expectedPath of [
+    '/health',
+    '/databases',
+    '/backups',
+    '/backups/:fileId/download',
+    '/backups/run',
+    '/cleanup/run',
+    '/history',
+    '/jobs/status',
+  ]) {
+    assert.ok(docsHtml.includes(expectedPath), `docs HTML should include ${expectedPath}`);
+  }
+  assert.ok(docsHtml.includes('Bearer &lt;API_TOKEN&gt;'));
+  assert.ok(docsHtml.includes('Try it out'));
 });

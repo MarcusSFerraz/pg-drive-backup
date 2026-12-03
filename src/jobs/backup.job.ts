@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getEnv } from '../config/env.js';
 import { logger } from '../config/logger.js';
+import { cleanupProjectFolder } from './cleanup.job.js';
 import { ensureProjectFolder, uploadBackupFile } from '../services/drive.service.js';
 import { recordBackupEvent, TriggerType } from '../services/history.service.js';
 import { notifyError } from '../services/notifier.service.js';
@@ -39,6 +40,25 @@ export function formatDateDDMMYYYY(date: Date, timeZone: string): string {
 }
 
 /**
+ * Formats the calendar day prior to `date` in the given IANA timezone as ddMMyyyy.
+ */
+export function formatYesterdayDDMMYYYY(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('pt-BR', {
+    timeZone,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).formatToParts(date);
+
+  const get = (type: string) =>
+    Number(parts.find((p) => p.type === type)?.value ?? '0');
+  const yesterdayUtc = new Date(
+    Date.UTC(get('year'), get('month') - 1, get('day') - 1)
+  );
+  return formatDateDDMMYYYY(yesterdayUtc, 'UTC');
+}
+
+/**
  * Builds the standardized compressed backup filename for a database and date tag.
  */
 export function buildBackupFileName(dbName: string, dateTag: string): string {
@@ -59,7 +79,7 @@ export async function runBackupJob(
     'Iniciando rotina de backup PostgreSQL → Google Drive'
   );
 
-  const dateTag = formatDateDDMMYYYY(new Date(), env.TZ);
+  const dateTag = formatYesterdayDDMMYYYY(new Date(), env.TZ);
 
   let databases: string[];
   try {
@@ -117,6 +137,22 @@ export async function runBackupJob(
         { db, fileName, driveFileId, sizeBytes: stat.size, durationMs },
         `Upload concluído para /${db}/${fileName}`
       );
+
+      try {
+        await cleanupProjectFolder(
+          { id: folderId, name: db },
+          { keepLast: env.RETENTION_KEEP_LAST, dryRun: false, trigger }
+        );
+      } catch (cleanupErr) {
+        const cleanupMessage = (cleanupErr as Error).message;
+        logger.error(
+          { err: cleanupErr, db },
+          'Falha na limpeza pós-backup do banco'
+        );
+        await notifyError(
+          `Backup de **${db}** salvo, mas falhou a limpeza: ${cleanupMessage}`
+        );
+      }
 
       results.push({
         database: db,

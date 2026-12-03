@@ -9,8 +9,7 @@ import {
 import { recordCleanupEvent, TriggerType } from '../services/history.service.js';
 import { notifyError } from '../services/notifier.service.js';
 
-const BACKUP_FILENAME_REGEX = /^.+-backup-\d{8}\.sql(\.gz)?$/;
-const DAY_MS = 24 * 60 * 60 * 1000;
+const BACKUP_FILENAME_REGEX = /^.+-backup-(\d{2})(\d{2})(\d{4})\.sql(\.gz)?$/;
 
 export interface CleanupFolderSummary {
   database: string;
@@ -26,7 +25,6 @@ export interface CleanupFolderSummary {
 
 export interface CleanupReport {
   dryRun: boolean;
-  retentionDays: number;
   keepLast: number;
   totalDeleted: number;
   folders: CleanupFolderSummary[];
@@ -37,6 +35,12 @@ export interface RunCleanupOptions {
   trigger?: TriggerType;
 }
 
+export interface CleanupFolderOptions {
+  keepLast: number;
+  dryRun: boolean;
+  trigger: TriggerType;
+}
+
 /**
  * Checks whether a Drive filename follows the managed backup naming convention.
  */
@@ -45,31 +49,135 @@ export function isManagedBackupFile(fileName: string): boolean {
 }
 
 /**
+ * Extracts the UTC midnight timestamp from a managed backup filename (`DDMMYYYY`), or null if invalid.
+ */
+export function parseBackupFileDateMs(fileName: string): number | null {
+  const match = fileName.match(BACKUP_FILENAME_REGEX);
+  if (!match) return null;
+
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const candidate = new Date(Date.UTC(year, month - 1, day));
+
+  if (
+    candidate.getUTCFullYear() !== year ||
+    candidate.getUTCMonth() !== month - 1 ||
+    candidate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return candidate.getTime();
+}
+
+function getBackupSortTimestamps(
+  file: Pick<DriveBackupFile, 'name' | 'createdTime'>
+): { primaryMs: number; createdMs: number } {
+  const parsedCreatedMs = new Date(file.createdTime).getTime();
+  const createdMs = Number.isNaN(parsedCreatedMs) ? 0 : parsedCreatedMs;
+  const nameDateMs = parseBackupFileDateMs(file.name);
+  return {
+    primaryMs: nameDateMs ?? createdMs,
+    createdMs,
+  };
+}
+
+/**
  * Selects backup files eligible for permanent deletion:
- * always preserves the newest `keepLast` managed files, and marks older ones exceeding `retentionDays`.
+ * sorts managed files newest-first by filename date (falling back to Drive `createdTime`),
+ * preserves the newest `keepLast` files, and marks all older excess files for deletion.
  */
 export function selectFilesToDelete<
   T extends Pick<DriveBackupFile, 'id' | 'name' | 'createdTime'>,
->(files: T[], keepLast: number, retentionDays: number, nowMs = Date.now()): {
+>(files: T[], keepLast: number): {
   managedCount: number;
   keptCount: number;
   toDelete: T[];
 } {
-  const managedFiles = files.filter((f) => isManagedBackupFile(f.name));
-  const protectedFiles = managedFiles.slice(0, keepLast);
-  const candidates = managedFiles.slice(keepLast);
-  const maxAgeMs = retentionDays * DAY_MS;
+  const safeKeepLast = Math.max(keepLast, 0);
+  const managedFiles = files
+    .filter((f) => isManagedBackupFile(f.name))
+    .sort((a, b) => {
+      const tsA = getBackupSortTimestamps(a);
+      const tsB = getBackupSortTimestamps(b);
+      if (tsB.primaryMs !== tsA.primaryMs) {
+        return tsB.primaryMs - tsA.primaryMs;
+      }
+      return tsB.createdMs - tsA.createdMs;
+    });
 
-  const toDelete = candidates.filter((file) => {
-    const createdMs = new Date(file.createdTime).getTime();
-    if (Number.isNaN(createdMs)) return false;
-    return nowMs - createdMs > maxAgeMs;
-  });
+  const protectedFiles = managedFiles.slice(0, safeKeepLast);
+  const toDelete = managedFiles.slice(safeKeepLast);
 
   return {
     managedCount: managedFiles.length,
     keptCount: protectedFiles.length,
     toDelete,
+  };
+}
+
+/**
+ * Applies retention cleanup to a single Google Drive project folder, keeping at most `keepLast` backups.
+ */
+export async function cleanupProjectFolder(
+  folder: { id: string; name: string },
+  options: CleanupFolderOptions
+): Promise<CleanupFolderSummary> {
+  const files = await listFolderBackups(folder.id);
+  const { managedCount, keptCount, toDelete } = selectFilesToDelete(
+    files,
+    options.keepLast
+  );
+
+  logger.info(
+    {
+      project: folder.name,
+      totalFiles: files.length,
+      managedCount,
+      kept: keptCount,
+      eligibleForDeletion: toDelete.length,
+    },
+    'Analisando retenção da pasta'
+  );
+
+  const deletedItems: CleanupFolderSummary['deleted'] = [];
+
+  for (const file of toDelete) {
+    if (options.dryRun) {
+      logger.info(
+        { project: folder.name, file: file.name },
+        '[DRY-RUN] Seria excluído'
+      );
+    } else {
+      await deleteFilePermanently(file.id);
+      recordCleanupEvent({
+        databaseName: folder.name,
+        fileName: file.name,
+        driveFileId: file.id,
+        fileCreatedAt: file.createdTime,
+        sizeBytes: file.sizeBytes,
+        triggerType: options.trigger,
+      });
+      logger.info(
+        { project: folder.name, file: file.name },
+        'Backup antigo excluído'
+      );
+    }
+
+    deletedItems.push({
+      id: file.id,
+      name: file.name,
+      createdTime: file.createdTime,
+      sizeBytes: file.sizeBytes,
+    });
+  }
+
+  return {
+    database: folder.name,
+    totalManaged: managedCount,
+    kept: keptCount,
+    deleted: deletedItems,
   };
 }
 
@@ -84,13 +192,12 @@ export async function runCleanupJob(
   const trigger: TriggerType = options.trigger ?? 'cli';
 
   logger.info(
-    { dryRun, trigger },
-    'Iniciando rotina de limpeza semanal no Google Drive'
+    { dryRun, trigger, keepLast: env.RETENTION_KEEP_LAST },
+    'Iniciando rotina de limpeza no Google Drive'
   );
 
   const report: CleanupReport = {
     dryRun,
-    retentionDays: env.RETENTION_DAYS,
     keepLast: env.RETENTION_KEEP_LAST,
     totalDeleted: 0,
     folders: [],
@@ -98,74 +205,23 @@ export async function runCleanupJob(
 
   try {
     const folders = await listProjectFolders();
-    const nowMs = Date.now();
 
     for (const folder of folders) {
-      const files = await listFolderBackups(folder.id);
-      const { managedCount, keptCount, toDelete } = selectFilesToDelete(
-        files,
-        env.RETENTION_KEEP_LAST,
-        env.RETENTION_DAYS,
-        nowMs
-      );
-
-      logger.info(
-        {
-          project: folder.name,
-          totalFiles: files.length,
-          managedCount,
-          kept: keptCount,
-          eligibleForDeletion: toDelete.length,
-        },
-        'Analisando retenção da pasta'
-      );
-
-      const deletedItems: CleanupFolderSummary['deleted'] = [];
-
-      for (const file of toDelete) {
-        if (dryRun) {
-          logger.info(
-            { project: folder.name, file: file.name },
-            '[DRY-RUN] Seria excluído'
-          );
-        } else {
-          await deleteFilePermanently(file.id);
-          recordCleanupEvent({
-            databaseName: folder.name,
-            fileName: file.name,
-            driveFileId: file.id,
-            fileCreatedAt: file.createdTime,
-            sizeBytes: file.sizeBytes,
-            triggerType: trigger,
-          });
-          logger.info(
-            { project: folder.name, file: file.name },
-            'Backup antigo excluído'
-          );
-        }
-
-        deletedItems.push({
-          id: file.id,
-          name: file.name,
-          createdTime: file.createdTime,
-          sizeBytes: file.sizeBytes,
-        });
-        report.totalDeleted += 1;
-      }
-
-      report.folders.push({
-        database: folder.name,
-        totalManaged: managedCount,
-        kept: keptCount,
-        deleted: deletedItems,
+      const summary = await cleanupProjectFolder(folder, {
+        keepLast: env.RETENTION_KEEP_LAST,
+        dryRun,
+        trigger,
       });
+
+      report.totalDeleted += summary.deleted.length;
+      report.folders.push(summary);
     }
 
     logger.info({ dryRun, totalDeleted: report.totalDeleted }, 'Rotina de limpeza finalizada');
     return report;
   } catch (err) {
-    logger.error({ err }, 'Erro na rotina de limpeza semanal');
-    await notifyError(`Erro na limpeza semanal do Drive: ${(err as Error).message}`);
+    logger.error({ err }, 'Erro na rotina de limpeza');
+    await notifyError(`Erro na limpeza do Drive: ${(err as Error).message}`);
     throw err;
   }
 }
